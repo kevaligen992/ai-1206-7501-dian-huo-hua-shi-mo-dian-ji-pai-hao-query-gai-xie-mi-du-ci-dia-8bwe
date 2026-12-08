@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -67,6 +68,16 @@ CREATE TABLE IF NOT EXISTS rewrite_receipts (
     payload_json TEXT NOT NULL,
     created_at_utc TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS rewrite_idempotency (
+    query_id TEXT PRIMARY KEY,
+    request_digest TEXT NOT NULL,
+    receipt_seq_no INTEGER NOT NULL,
+    receipt_id TEXT NOT NULL,
+    entry_hash TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
 """
 
 
@@ -85,6 +96,10 @@ class WalVaultDB:
         self.degraded_code: str | None = None
         self.degraded_reason: str | None = None
         self._conn: sqlite3.Connection | None = None
+        # Serialize in-process writers: SQLite's BEGIN IMMEDIATE blocks other
+        # *connections*, but a single connection shared across threads can still
+        # observe "cannot start a transaction within a transaction".
+        self._write_lock = threading.RLock()
         self._open_connection()
 
     def _open_connection(self) -> None:
@@ -134,14 +149,15 @@ class WalVaultDB:
     def begin_immediate(self) -> Iterator[sqlite3.Connection]:
         """Acquire a SQLite write lock up-front via BEGIN IMMEDIATE."""
         conn = self.connection
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
+        with self._write_lock:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
     def fetch_all(self, sql: str, params: tuple[object, ...] = ()) -> list[dict[str, object]]:
         cur = self.connection.execute(sql, params)

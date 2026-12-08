@@ -17,6 +17,39 @@ class LedgerExportError(RuntimeError):
         self.message = message
 
 
+class IdempotencyKeyConflictError(RuntimeError):
+    """Raised when the same query_id is reused for a materially different request."""
+
+    def __init__(self, query_id: str, message: str) -> None:
+        super().__init__(message)
+        self.code = "ERR_IDEMPOTENCY_KEY_CONFLICT"
+        self.query_id = query_id
+
+
+class ReceiptReplayError(RuntimeError):
+    """Raised when a stored idempotent response snapshot no longer matches its receipt digest."""
+
+    def __init__(self, query_id: str, message: str) -> None:
+        super().__init__(message)
+        self.code = "ERR_RESPONSE_SNAPSHOT_MISMATCH"
+        self.query_id = query_id
+
+
+class EditionSupersededError(RuntimeError):
+    """Raised when the routed edition is no longer active/canary at receipt commit time."""
+
+    def __init__(self, edition_id: str, expected_config_hash: str, active_edition_id: str | None) -> None:
+        msg = (
+            f"Edition '{edition_id}' ({expected_config_hash}) was superseded before the rewrite receipt "
+            f"could be committed; current active edition is '{active_edition_id}'"
+        )
+        super().__init__(msg)
+        self.code = "ERR_EDITION_SUPERSEDED"
+        self.edition_id = edition_id
+        self.expected_config_hash = expected_config_hash
+        self.active_edition_id = active_edition_id
+
+
 @dataclass(frozen=True)
 class LedgerReceipt:
     """Single hash-chained audit receipt persisted for an EDM electrode rewrite."""

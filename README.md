@@ -12,7 +12,8 @@
 - **粗晶放电错代拦截与半开时效窗 (`discharge_compat_gate`)**：拦截镜面放电（`MIRROR_EDM`）与精加工（`FINE_FINISHING`）场景中误代入的粗晶/中晶石墨牌号，校验 UTC 半开有效窗 `[start_utc, end_utc)` 与窗口重叠冲突，并输出拦截单。
 - **极端对数概率平移稳定化与 OOD 拒识 (`electrode_logit_cal`)**：采用极值平移 LogSumExp 与 Softmax 处理 `±500` 极端 Logits（对比 50 位 `Decimal` 基线验证），结合温度缩放校准降低 ECE，并以 Helmholtz 自由能阈值拒绝分布外噪声检索词。
 - **SQLite WAL 乐观锁词典库与级联失效 (`graphite_dict_vault`)**：基于 `BEGIN IMMEDIATE` 事务与单调 `version_seq` 乐观锁实现词典发布、灰度路由（SHA-256 确定性分桶）与回滚，版本切换时向 `graphite_alias_dag`、`discharge_compat_gate`、`edm_rewrite_ledger` 广播 `config_hash` 缓存失效通知。
-- **防篡改哈希链台账与原子导出 (`edm_rewrite_ledger`)**：以 `prev_hash -> entry_hash` SHA-256 哈希链持久化每次改写凭证，支持全链验真与临时文件 + `fsync` + `os.replace` 原子 JSON 导出。
+- **防篡改哈希链台账与幂等重放 (`edm_rewrite_ledger`)**：以 `prev_hash -> entry_hash` SHA-256 哈希链持久化每次改写凭证，支持全链验真、按 `query_id` 幂等重放（重试返回同一回执与响应快照、不重复记账）、注释提交守卫（版次在提交前被撤换则返回 `ERR_EDITION_SUPERSEDED`）与临时文件 + `fsync` + `os.replace` 原子 JSON 导出。
+- **镜面工单推荐判定 (`recommendation`)**：粗晶被拦后仅依据存活牌号的改写分支证据决定是否推荐（`RECOMMEND` / `REJECT_SINGLE_WEAK` / `REJECT_WEAK_EVIDENCE` / `REJECT_AMBIGUOUS` / `REJECT_ALL_BLOCKED` / `REJECT_OOD`），不把被拦牌号高分折回分母，也不因分母只剩合规牌号而放行。
 - **空集安全离线评测探针 (`electrode_eval_probe`)**：计算 `MRR`、`NDCG@k`、`Recall@k`、`Precision@k`，安全隔离 `EMPTY_RELEVANT_SET`、`EMPTY_PREDICTIONS` 与 `ALL_NEGATIVE_BUCKET` 退化分桶。
 
 ## 快速运行

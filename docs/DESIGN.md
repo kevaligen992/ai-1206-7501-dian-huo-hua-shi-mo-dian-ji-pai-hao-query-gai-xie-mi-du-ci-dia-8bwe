@@ -16,6 +16,7 @@
 | `electrode_logit_cal` | 平移 LogSumExp/Softmax、温度缩放 ECE 校准与自由能 OOD 拒识 | `ElectrodeLogitCalService.calibrate` | `src/graphite_elec_query/electrode_logit_cal/service.py` | `tests/test_electrode_logit_cal.py` |
 | `graphite_dict_vault` | SQLite WAL `BEGIN IMMEDIATE` 乐观锁发版、灰度分桶、回滚与失效广播 | `POST /api/editions/publish` / `CLI edition` | `src/graphite_elec_query/graphite_dict_vault/service.py` | `tests/test_graphite_dict_vault.py` |
 | `edm_rewrite_ledger` | SHA-256 哈希链凭证追加、全链篡改检测与临时文件原子 JSON 导出 | `GET /api/ledger/receipts` / `export_receipts_atomic` | `src/graphite_elec_query/edm_rewrite_ledger/service.py` | `tests/test_edm_rewrite_ledger.py` |
+| `recommendation` | 粗晶拦截后的推荐判定：仅用存活牌号的改写分支作为证据，输出推荐或拒识缘由 | `GraphiteQueryPipeline.rewrite_query` 响应 `recommendation` | `src/graphite_elec_query/recommendation.py` | `tests/test_recommendation.py` |
 | `electrode_eval_probe` | 离线 MRR、NDCG@k、Recall@k 与空相关集/空预测/全负分桶隔离 | `POST /api/eval/probe` / `CLI eval` | `src/graphite_elec_query/electrode_eval_probe/service.py` | `tests/test_electrode_eval_probe.py` |
 
 ## 3. 关键边界条件与防错设计
@@ -30,6 +31,10 @@
 | 含 BOM/零宽/Emoji 的全角查询 | 归一后实体起止偏移错位 | 在逐字符簇归并阶段记录原文字符区间与 UTF-8 字节区间映射表，还原切片逐字节一致 | `src/graphite_elec_query/edm_query_lexer/service.py` | `tests/test_edm_query_lexer.py::TestEdmQueryLexer::test_bom_zero_width_emoji_utf8_byte_offsets` |
 | 换版后下游命中旧配置缓存 | 改写树或拦截规则返回过期版本结论 | 下游缓存统一绑定 `config_hash` 键；发版/灰度/回滚后广播 `invalidate_cache` 清空旧键 | `src/graphite_elec_query/graphite_dict_vault/service.py` | `tests/test_graphite_dict_vault.py::TestGraphiteDictVault::test_publish_and_rollback_broadcast_cache_invalidation` |
 | 评测集含空相关集或全负分桶 | 指标分母为零崩溃或虚高假分数 | 显式标注 `EMPTY_RELEVANT_SET`、`EMPTY_PREDICTIONS`、`ALL_NEGATIVE_BUCKET` 并隔离无效分母 | `src/graphite_elec_query/electrode_eval_probe/service.py` | `tests/test_electrode_eval_probe.py::TestElectrodeEvalProbe::test_all_negative_and_empty_slices_safe` |
+| 粗晶拦截后仅剩合规牌号 | 分母只剩合规牌号导致 Softmax = 1.0，过度可靠 | 推荐判定只取存活牌号的改写分支做证据，单一弱证据或无证据即拒识并给出缘由 | `src/graphite_elec_query/recommendation.py` | `tests/test_recommendation_flow.py::TestRecommendationFlow::test_single_survivor_without_rewrite_evidence_is_refused` |
+| 被拦高分的无关词 | 把粗晶高分折回分母反而放过无关词 | 证据分只统计 `target_grade ∈ allowed_grades` 的分支，被拦分支不进入证据与领先差 | `src/graphite_elec_query/recommendation.py` | `tests/test_recommendation_flow.py::TestRecommendationFlow::test_blocked_high_logit_does_not_promote_unrelated_compliant_grade` |
+| 换版/回滚抢先于查询记账 | 回执与已撤版次的推荐一同落盘 | 台账事务内按 `routing_key` 重算路由并复核 `config_hash`，失配抛 `ERR_EDITION_SUPERSEDED` | `src/graphite_elec_query/edm_rewrite_ledger/service.py` | `tests/test_recommendation_flow.py::TestEditionRace::test_edition_rotated_before_commit_blocks_stale_receipt` |
+| 响应丢失后并发重试同一请求 | 判定漂移或台账重复记账 | `query_id` + `request_digest` 幂等键；重试重放响应快照与回执，不同 payload/digest 抛 `ERR_IDEMPOTENCY_KEY_CONFLICT` | `src/graphite_elec_query/edm_rewrite_ledger/service.py` | `tests/test_recommendation_flow.py::TestIdempotentRewrite::test_concurrent_retries_share_one_receipt_and_decision` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与传播一致性**：`active_edition_state.version_seq` 严格单调递增；任何激活或回滚变更均更新 `config_hash` 并同步清理下游三个消费模块缓存，防止版本撕裂。

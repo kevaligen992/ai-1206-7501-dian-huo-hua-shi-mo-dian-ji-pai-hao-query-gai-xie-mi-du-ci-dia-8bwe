@@ -46,6 +46,19 @@
 - **乐观锁状态迁移**：SQLite WAL 下 `BEGIN IMMEDIATE` 事务检查 `expected_version == active_edition_state.version_seq`；成功则 `version_seq += 1`，失败返回 `STALE_VERSION_CONFLICT`（HTTP 409）。
 - **哈希链不变量**：首条记录 `prev_hash = "0" * 64`，第 $n$ 条记录满足 `prev_hash[n] == entry_hash[n-1]`。
 - **只读路径降级**：若目标 SQLite 文件父路径不可写（例如父路径为普通文件），`WalVaultDB(..., fallback_to_memory=True)` 自动降级为 `:memory:` 模式并标注 `VAULT_STORAGE_UNWRITABLE`。
+- **版次提交守卫**：改写回执在台账 `BEGIN IMMEDIATE` 事务内按 `routing_key` 重算确定性路由，并复核 `dictionary_editions` 的 `config_hash`。若发版/灰度收缩/回滚在路由判定与提交之间抢先完成，拒绝写入回执并返回 `ERR_EDITION_SUPERSEDED`（HTTP 409），不交出已撤版次的结论。
+- **请求幂等与回执重放**：显式 `query_id` 作为幂等键。`request_digest` 覆盖 `raw_query / process_mode / spec_text / timestamp_utc / raw_logits / routing_key`；同一 `query_id` 与同一 digest 的重试返回首次落盘响应快照（`replayed = true`），不重复追加台账；同一 `query_id` 配不同 digest 或不同版次返回 `ERR_IDEMPOTENCY_KEY_CONFLICT`（HTTP 409）。
+
+## 3.1 镜面工单推荐判定
+粗晶拦截后仅保留 `allowed_grades`，推荐判定不再把被拦牌号的高分折回 softmax 分母，也不因分母只剩合规牌号而直接放行。证据只取**存活牌号**对应的改写分支：
+
+- 证据分 $\text{evidence}(g) = \max_{b \to g} \text{length\_norm\_score}(b)$，仅统计 `target_grade ∈ allowed_grades` 的分支。
+- `RECOMMEND`：最高证据分 $\ge 0.45$，且关系链不含 `DIRTY_CROSS_TIER`；多个存活牌号时还要求领先第二名 $\ge 0.08$。
+- `REJECT_SINGLE_WEAK`：只剩一个合规牌号且证据薄弱（低分 / 脏跨档关系），或唯一存活牌号无任何改写分支支撑（`NO_REWRITE_EVIDENCE`）。
+- `REJECT_WEAK_EVIDENCE`：多个存活牌号，但均无足够证据。
+- `REJECT_AMBIGUOUS`：多个存活牌号但领先差不足 `0.08`。
+- `REJECT_ALL_BLOCKED`：全部候选被拦（`ALL_CANDIDATES_BLOCKED`）或根本无候选（`NO_ALLOWED_GRADE`）。
+- `REJECT_OOD`：校准已判为分布外（仅当实际执行了校准）。
 
 ## 4. HTTP JSON 接口清单
 - `GET /healthz`：健康状态、当前激活词典与存储模式。
@@ -54,7 +67,7 @@
 - `POST /api/editions/publish`：带 `expected_version` 发布新词典版本。
 - `POST /api/editions/canary`：配置确定性 SHA-256 灰度比例。
 - `POST /api/editions/rollback`：带 `expected_version` 回滚至指定版本。
-- `POST /api/query/rewrite`：执行全链路查询改写、粗晶错代拦截、校准与台账落盘。
+- `POST /api/query/rewrite`：执行全链路查询改写、粗晶错代拦截、校准、推荐判定与幂等台账落盘；响应含 `recommendation.action` / `recommended_grade` / `reason_codes` 与 `replayed`。
 - `POST /api/compat/check`：单独执行工艺模式物理兼容性核验。
 - `GET /api/ledger/receipts`：拉取哈希链台账与验真结果。
 - `POST /api/eval/probe`：运行离线 MRR / NDCG@k / Recall@k 评测探针。

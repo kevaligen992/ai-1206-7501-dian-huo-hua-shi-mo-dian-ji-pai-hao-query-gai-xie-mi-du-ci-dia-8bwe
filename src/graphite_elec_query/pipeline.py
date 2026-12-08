@@ -15,12 +15,18 @@ from graphite_elec_query.discharge_compat_gate import (
     build_half_open_window,
 )
 from graphite_elec_query.edm_query_lexer import EdmQueryLexerService
-from graphite_elec_query.edm_rewrite_ledger import EdmRewriteLedgerService
+from graphite_elec_query.edm_rewrite_ledger import (
+    EdmRewriteLedgerService,
+    IdempotencyKeyConflictError,
+    ReceiptCommit,
+    compute_request_digest,
+)
 from graphite_elec_query.electrode_eval_probe import ElectrodeEvalProbeService
 from graphite_elec_query.electrode_logit_cal import ElectrodeLogitCalService
 from graphite_elec_query.grain_spec_norm import GrainSpecNormService, NormalizedGraphiteSpec
 from graphite_elec_query.graphite_alias_dag import AliasEdge, GraphiteAliasDagService
 from graphite_elec_query.graphite_dict_vault import GraphiteDictVaultService
+from graphite_elec_query.recommendation import decide_recommendation
 from graphite_elec_query.wal_vault_db import StaleEditionError, WalVaultDB
 
 
@@ -132,7 +138,32 @@ class GraphiteQueryPipeline:
         timestamp_utc: str = "2026-12-10T08:30:00Z",
     ) -> dict[str, object]:
         qid = query_id or f"q-{uuid.uuid4().hex[:10]}"
+        request_digest = compute_request_digest(
+            raw_query=raw_query,
+            process_mode=process_mode,
+            spec_text=spec_text,
+            timestamp_utc=timestamp_utc,
+            raw_logits=raw_logits,
+            routing_key=routing_key,
+        )
         route = self.vault.route_request(routing_key)
+
+        # A repeated request (lost response + concurrent retry) must replay the
+        # original verdict and receipt rather than re-judging against a possibly
+        # different edition. This lookup runs before any fresh work, so a retry
+        # returns the very same receipt that the lost response carried.
+        replay = self.ledger.lookup_idempotent(qid) if query_id is not None else None
+        if replay is not None:
+            if replay.request_digest != request_digest:
+                # Same key, different request body: refuse to silently return the old answer.
+                raise IdempotencyKeyConflictError(
+                    qid,
+                    f"query_id '{qid}' was already used for a different rewrite request",
+                )
+            response = dict(replay.response_payload)
+            response["replayed"] = True
+            return response
+
         edition = self.vault.get_edition(route.selected_edition_id)
         if edition is None:
             raise RuntimeError(f"Selected edition missing: {route.selected_edition_id}")
@@ -170,7 +201,9 @@ class GraphiteQueryPipeline:
             windows=[ed_window],
         )
 
-        # Build logit map restricted to compat-allowed grades (or explicit OOD raw logits)
+        # Build logit map restricted to compat-allowed grades (or explicit OOD raw logits).
+        # Blocked grades are never re-added to the denominator; doing so would let
+        # unrelated high-logit words drag an unconnected compliant grade along.
         if raw_logits is not None:
             eligible_logits = {
                 g: float(v) for g, v in raw_logits.items() if g in gate_res.allowed_grades
@@ -203,6 +236,17 @@ class GraphiteQueryPipeline:
                 "reason_codes": ["NO_COMPATIBLE_GRADE_CANDIDATES"],
             }
 
+        recommendation = decide_recommendation(
+            tree.branches,
+            gate_res.allowed_grades,
+            rejected_all_blocked=bool(gate_res.block_tickets) and not gate_res.allowed_grades,
+            # Only propagate OOD when calibration actually ran and rejected. The
+            # "no eligible logits" fallback above is a different condition and
+            # must not be relabelled as OOD.
+            is_ood=bool(eligible_logits) and bool(cal_dict.get("is_ood")),
+        )
+        rec_dict = recommendation.to_dict()
+
         receipt_payload = {
             "process_mode": process_mode,
             "normalized_query": lexed.normalized_text,
@@ -211,16 +255,12 @@ class GraphiteQueryPipeline:
             "blocked_grades": [t.candidate_grade for t in gate_res.block_tickets if not t.allowed],
             "calibration_action": cal_dict["action"],
             "top_grade": cal_dict["top_grade"],
+            "recommendation_action": rec_dict["action"],
+            "recommended_grade": rec_dict["recommended_grade"],
+            "recommendation_reasons": rec_dict["reason_codes"],
         }
-        receipt = self.ledger.append_receipt(
-            query_id=qid,
-            edition_id=edition.edition_id,
-            config_hash=edition.config_hash,
-            route_bucket=route.route_lane,
-            payload=receipt_payload,
-        )
 
-        return {
+        response_payload = {
             "query_id": qid,
             "route_decision": route.to_dict(),
             "lexed": lexed.to_dict(),
@@ -229,8 +269,54 @@ class GraphiteQueryPipeline:
             "compat_gate": gate_res.to_dict(),
             "blocked_logit_grades": blocked_from_logits,
             "calibration": cal_dict,
-            "ledger_receipt": receipt.to_dict(),
+            "recommendation": rec_dict,
+            "replayed": False,
         }
+
+        if query_id is None:
+            # Anonymous requests cannot be replayed, so they only get a plain receipt.
+            receipt = self.ledger.append_receipt(
+                query_id=qid,
+                edition_id=edition.edition_id,
+                config_hash=edition.config_hash,
+                route_bucket=route.route_lane,
+                payload=receipt_payload,
+            )
+            response_payload["ledger_receipt"] = receipt.to_dict()
+            return response_payload
+
+        # The response snapshot must carry the receipt so a replay returns a
+        # byte-for-byte identical body. Receipt fields (receipt_id/seq_no/hash)
+        # only exist partway through the transaction, so bind the receipt into
+        # the snapshot via the builder callback.
+        def _append(receipt: object) -> "dict[str, object]":
+            snapshot = dict(response_payload)
+            snapshot["ledger_receipt"] = receipt.to_dict()  # type: ignore[attr-defined]
+            return snapshot
+
+        stored = self.ledger.append_receipt(
+            query_id=qid,
+            edition_id=edition.edition_id,
+            config_hash=edition.config_hash,
+            route_bucket=route.route_lane,
+            payload=receipt_payload,
+            request_digest=request_digest,
+            response_builder=_append,
+            guard_edition_state=True,
+            routing_key=routing_key,
+            want_commit=True,
+        )
+        assert isinstance(stored, ReceiptCommit)
+        if stored.replayed:
+            # A concurrent retry beat us to the ledger inside the same transaction
+            # window. Return its snapshot, not our freshly computed (possibly
+            # different-edition) body, so both callers see one identical answer.
+            replay_body = dict(stored.response_payload or {})
+            replay_body["replayed"] = True
+            return replay_body
+
+        response_payload["ledger_receipt"] = stored.receipt.to_dict()
+        return response_payload
 
     def check_compat(
         self,

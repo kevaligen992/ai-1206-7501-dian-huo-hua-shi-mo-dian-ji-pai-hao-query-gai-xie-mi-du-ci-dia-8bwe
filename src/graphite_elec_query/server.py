@@ -11,6 +11,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from graphite_elec_query.edm_rewrite_ledger import (
+    EditionSupersededError,
+    IdempotencyKeyConflictError,
+    ReceiptReplayError,
+)
 from graphite_elec_query.pipeline import GraphiteQueryPipeline
 from graphite_elec_query.wal_vault_db import StaleEditionError
 
@@ -140,6 +145,10 @@ class GraphiteQueryApp:
             }
         except StaleEditionError as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc), "code": exc.code}
+        except (IdempotencyKeyConflictError, EditionSupersededError) as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc), "code": exc.code}
+        except ReceiptReplayError as exc:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc), "code": exc.code}
         except (ValueError, TypeError) as exc:
             return HTTPStatus.BAD_REQUEST, {
                 "error": str(exc),
